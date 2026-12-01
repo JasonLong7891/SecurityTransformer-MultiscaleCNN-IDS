@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Runs every configuration for seeds 42, 1 and 7. Usage: bash run_experiments.sh [seeds...]
+# Runs every hybrid-model configuration for seeds 42, 1 and 7. Usage: bash run_experiments.sh [seeds...]
 set -e
 SEEDS=${@:-"42 1 7"}
 
@@ -19,8 +19,6 @@ for SEED in $SEEDS; do
     # without the text pathway; class-weighted loss instead of SMOTE-NC
     python $SCRIPT --seed $SEED --no-text
     python $SCRIPT --seed $SEED --imbalance classweight
-    # gradient boosting on the same input fields
-    python baselines/gradient_boosting.py --dataset $DATASET --seed $SEED
   done
   python models/hybrid_ids_ton_iot.py --seed $SEED --split chronological
   python models/hybrid_ids_edge_iiot.py --seed $SEED --no-host-fields

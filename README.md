@@ -19,12 +19,11 @@ models/
     hybrid_ids_ton_iot.py     hybrid model on TON-IoT
     hybrid_ids_edge_iiot.py   hybrid model on Edge-IIoTset
 baselines/
-    gradient_boosting.py      gradient boosting on the same input fields, without text
     frozen_bert_baseline.py   re-implementation of the frozen-BERT framework of Algarni et al. (Sensors, 2026)
 analysis/
     statistics.py             mean and standard deviation over seeds; paired comparisons (seed-level
                               t-interval and paired bootstrap)
-run_experiments.sh            every configuration for seeds 42, 1 and 7
+run_experiments.sh            every hybrid-model configuration for seeds 42, 1 and 7
 requirements.txt
 ```
 
@@ -36,8 +35,8 @@ Python 3.10 and the packages in `requirements.txt`:
 pip install -r requirements.txt
 ```
 
-A CUDA GPU is needed to train the hybrid model on the full data sets; data preparation, the gradient-boosting
-baseline and the analysis run on CPU.
+A CUDA GPU is needed to train the hybrid model on the full data sets and to compute the frozen-BERT embeddings;
+data preparation, the classifier stage of the frozen-BERT baseline and the analysis run on CPU.
 
 ## Data and encoders
 
@@ -85,13 +84,24 @@ baseline and the analysis run on CPU.
    computed once per distinct record and cached in `cache/`. Training uses three learning-rate phases (5, 8 and
    7 epochs); the checkpoint with the highest validation macro-F1 is evaluated once on the test set.
 
-3. **Baselines**
+3. **Frozen-BERT baseline** (re-implementation of Algarni et al., on the same splits and seeds)
+
+   The first stage computes the BERT embeddings once per dataset and variant (GPU); the second fits the
+   classifier for one seed (CPU).
 
    ```
-   python baselines/gradient_boosting.py --dataset ton_iot --seed 42
    python baselines/frozen_bert_baseline.py embed --dataset ton
    python baselines/frozen_bert_baseline.py fit --dataset ton --seed 42
+   python baselines/frozen_bert_baseline.py embed --dataset edge --variant no_hosts
+   python baselines/frozen_bert_baseline.py fit --dataset edge --seed 42 --variant no_hosts
    ```
+
+   | `--variant` | Input |
+   |---|---|
+   | `full` (default) | all fields, including the source and destination addresses |
+   | `no_hosts` | source and destination addresses written as 0.0.0.0 |
+   | `model_inputs` | TON-IoT only: the 13 input fields of the hybrid model |
+   | `numeric_only` | numerical and Boolean fields only, without the text embedding |
 
 4. **All configurations and summary**
 
@@ -109,6 +119,9 @@ Every run writes `results/<dataset>/<run>/seed<seed>/`:
 - `predictions.npz`: true labels, predicted labels and class probabilities of the test records
 - `metrics.json`: accuracy, balanced accuracy, macro- and weighted-F1, per-class precision, recall and F1, the
   confusion matrix, the selected checkpoint and the validation macro-F1 of every epoch
+
+The split indices, logs, per-seed results, test-set predictions and trained weights of the runs reported in the
+article are available from the corresponding author on request.
 
 ## License
 
