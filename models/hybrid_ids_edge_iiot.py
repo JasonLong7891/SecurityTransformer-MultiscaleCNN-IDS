@@ -520,6 +520,12 @@ for v, value in zip(selectable, best["weights"]):
 print(f"Training took {(time.time() - t0) / 60:.1f} min; best checkpoint: {best['epoch']} "
       f"(validation macro-F1 {best['macro_f1']:.4f})")
 
+# Validation probabilities of the selected checkpoint (saved with the test predictions)
+val_probs = model.predict(x_val, batch_size=4096, verbose=0).astype(np.float32)
+val_macro_f1_restored = float(f1_score(y["val"], np.argmax(val_probs, axis=1), labels=list(range(len(CLASSES))),
+                                       average="macro", zero_division=0))
+print(f"Validation macro-F1 of the restored checkpoint: {val_macro_f1_restored:.4f}")
+
 # ======================================================================================================
 # Test evaluation (once, with the selected checkpoint)
 # ======================================================================================================
@@ -581,11 +587,21 @@ if args.robustness:
 # ======================================================================================================
 out_dir.mkdir(parents=True, exist_ok=True)
 np.savez_compressed(out_dir / "predictions.npz", y_true=y["test"].astype(np.int16), y_pred=y_pred.astype(np.int16),
-                    probs=probs.astype(np.float32))
+                    probs=probs.astype(np.float32), y_val=y["val"].astype(np.int16), val_probs=val_probs)
+# Selected-checkpoint weights: every variable in `selectable` (the frozen text table is excluded; it is the cache file)
+np.savez_compressed(out_dir / "checkpoint_weights.npz",
+                    **{f"w{i:04d}": np.asarray(w) for i, w in enumerate(best["weights"])})
+checkpoint_weights = {
+    "file": "checkpoint_weights.npz",
+    "variables": [{"array": f"w{i:04d}", "path": v.path, "shape": [int(d) for d in v.shape],
+                   "dtype": str(np.asarray(w).dtype)} for i, (v, w) in enumerate(zip(selectable, best["weights"]))],
+    "text_table_cache": cache_file.name if text_table is not None else None,
+}
 summary = {"dataset": "edge_iiot", "run": run_name, "seed": args.seed, "options": vars(args),
            "records": {"train": int(len(train_df)), "train_added_by_oversampling": int((~real).sum()),
                        "validation": int(len(val_df)), "test": int(len(test_df))},
-           "selected_checkpoint": best["epoch"], "best_val_macro_f1": best["macro_f1"], "epochs": history,
+           "selected_checkpoint": best["epoch"], "best_val_macro_f1": best["macro_f1"],
+           "val_macro_f1_restored": val_macro_f1_restored, "checkpoint_weights": checkpoint_weights, "epochs": history,
            "test": results, "robustness": robustness}
 with open(out_dir / "metrics.json", "w") as f:
     json.dump(summary, f, indent=2)
