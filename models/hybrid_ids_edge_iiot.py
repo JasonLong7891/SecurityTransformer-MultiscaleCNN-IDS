@@ -512,7 +512,8 @@ t0 = time.time()
 for phase, epochs, lr in PHASES:
     callback.phase = phase
     model.compile(optimizer=keras.optimizers.AdamW(learning_rate=lr, global_clipnorm=1.0),
-                  loss=keras.losses.CategoricalCrossentropy(label_smoothing=LABEL_SMOOTHING))
+                  loss=keras.losses.CategoricalCrossentropy(label_smoothing=LABEL_SMOOTHING),
+                  jit_compile=False)   # no XLA: its kernels cannot be compiled for compute capability 12.0 with CUDA 12.3
     model.fit(x_train, y_train_onehot, sample_weight=w_train, batch_size=BATCH_SIZE,
               epochs=1 if args.quick_test else epochs, shuffle=True, callbacks=[callback], verbose=2)
 for v, value in zip(selectable, best["weights"]):
