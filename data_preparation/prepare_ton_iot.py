@@ -6,35 +6,23 @@ Steps:
   2. split     70/30 split stratified by class (random_state = 42); in the training part, every attack class
                with more than 150,000 records is capped at 150,000 by random sampling (Normal, Ransomware and
                MITM are kept in full)
-  3. test set  from the 30% partition, every record identical to a training record (all columns) is removed;
-               then TEST_COUNTS records are drawn per class with seed 42.
-                 * For the seven classes reduced by the 150k cap (Scanning, DDoS, DoS, XSS, Password,
-                   Backdoor, Injection), TEST_COUNTS equals the per-class test file of the original
-                   submission.
-                 * For Normal, Ransomware and MITM, TEST_COUNTS equals the number of records remaining after
-                   deduplication in the reference run.  The counts are fixed so that the test set contains
-                   exactly 488,162 records and the per-class counts of Table 1 of the manuscript are
-                   reproduced.  If the raw data or the deduplication step ever changes, the per-class
-                   assertions at the end of make_test_set() will fail loudly rather than silently changing
-                   the test size.
-  4. chronological (optional) within each class, the earliest 70% of the records by timestamp form the
-               training pool (capped as above) and the latest 30% the test pool; test records identical to a
-               training record are removed, and either TEST_COUNTS records (--chronological-draw fixed, the
-               default) or every remaining record (--chronological-draw all) is kept.
-
-               NOTE: the manuscript reports a chronological test set of 562,625 records.  That number
-               corresponds to --chronological-draw all.  The manuscript also describes pooling the training
-               records with the 538,917-record TON-IoT test file of the original submission before the
-               chronological split; that pooling step is NOT implemented here, because the original
-               submission's test file is not part of this release.  Use --chronological-draw all to match
-               the manuscript's chronological test size, and add the pooling step separately if exact
-               reproduction of the manuscript's chronological run is required.
+  3. test set  from the 30% partition, every record identical to a training record (all columns except
+               source_file) is removed;
+               for the seven classes reduced by the cap (Backdoor, DDoS, DoS, Injection, Password, Scanning,
+               XSS), as many records are drawn (seed 42) as the TON-IoT test file of the original submission
+               holds for that class; Normal, Ransomware and MITM keep all their remaining records. The result
+               (488,162 records) is checked against the expected per-class counts.
+  4. chronological (optional, --original-test-file) the training records are pooled with the TON-IoT test
+               file of the original submission and exact duplicates are removed; within each class, the
+               earliest 70% of the records by timestamp form the training part (capped as above) and the latest
+               30% the test set (expected: 562,625 records, 251 of them MITM).
 
 Output (in --out-dir): ton_iot_train.csv, ton_iot_test.csv, ton_iot_train_chronological.csv,
 ton_iot_test_chronological.csv.
 
 Usage:
-    python data_preparation/prepare_ton_iot.py --raw-dir <folder with Network_dataset_*.csv> --out-dir data
+    python data_preparation/prepare_ton_iot.py --raw-dir <folder with Network_dataset_*.csv> --out-dir data \
+        [--original-test-file <TON-IoT test file of the original submission, 538,917 records>]
 """
 import argparse
 import glob
@@ -51,24 +39,13 @@ CAP = 150_000
 NEVER_CAPPED = ["ransomware", "mitm"]          # plus any attack class with fewer than 5,000 records
 SMALL_CLASS = 5_000
 
-# Per-class test sizes reported in Table 1 of the manuscript; their sum is EXPECTED_TEST_SIZE.
-TEST_COUNTS = {
-    "backdoor": 6580,
-    "ddos": 79722,
-    "dos": 43896,
-    "injection": 5904,
-    "mitm": 314,
-    "normal": 201719,
-    "password": 22237,
-    "ransomware": 8284,
-    "scanning": 92183,
-    "xss": 27323,
-}
+# Test records per class. Capped classes: drawn to the counts of the original submission's test file.
+# Normal, Ransomware and MITM: every remaining record is kept; the counts are the expected numbers.
+TEST_COUNTS = {"backdoor": 6580, "ddos": 79722, "dos": 43896, "injection": 5904, "password": 22237,
+               "scanning": 92183, "xss": 27323}
+KEEP_ALL = {"normal": 201_719, "ransomware": 8_284, "mitm": 314}
 EXPECTED_TEST_SIZE = 488_162
-assert sum(TEST_COUNTS.values()) == EXPECTED_TEST_SIZE, (
-    f"TEST_COUNTS sum to {sum(TEST_COUNTS.values()):,}, expected {EXPECTED_TEST_SIZE:,}"
-)
-
+EXPECTED_CHRONOLOGICAL = {"test": 562_625, "mitm": 251}
 READ_AS_TEXT = dict(encoding="latin1", dtype=str, keep_default_na=False, na_filter=False)
 
 
@@ -100,41 +77,33 @@ def cap_training(train_df):
     counts = attack["type"].value_counts()
     keep_all = set(NEVER_CAPPED) | set(counts[counts < SMALL_CLASS].index)
     small, large = attack[attack["type"].isin(keep_all)], attack[~attack["type"].isin(keep_all)]
-    large = large.groupby("type", group_keys=False).apply(lambda g: g.sample(n=min(len(g), CAP), random_state=SEED))
+    if len(large):
+        large = pd.concat([g.sample(n=min(len(g), CAP), random_state=SEED) for _, g in large.groupby("type", sort=True)])
     return pd.concat([normal, small, large]).sample(frac=1, random_state=SEED)
 
 
 def row_keys(df):
-    """Two 64-bit hashes per record (all columns, as text), used to find records identical to a training record."""
+    """Two 64-bit hashes per record (the given columns, as text), used to find identical records."""
     a = pd.util.hash_pandas_object(df, index=False, hash_key="ton-clean-key-01").to_numpy(np.uint64)
     b = pd.util.hash_pandas_object(df, index=False, hash_key="ton-clean-key-02").to_numpy(np.uint64)
     return list(zip(a.tolist(), b.tolist()))
 
 
-def draw_per_class(labels, keep, rng, allow_short=False):
-    """
-    Draw TEST_COUNTS[c] records of class c from the positions where keep is True.
-
-    By default (allow_short=False) this raises when fewer than TEST_COUNTS[c] records are available, so
-    that the test size cannot silently drift away from EXPECTED_TEST_SIZE.  Set allow_short=True only for
-    the optional chronological split, where the per-class availability differs from the main split.
-    """
+def draw_test_records(labels, keep, rng):
+    """Positions of the test records: TEST_COUNTS[c] records drawn for a capped class, every available record of
+    Normal, Ransomware and MITM. Raises if a class has fewer records than required or than expected."""
     picks, report = [], {}
-    for c in sorted(TEST_COUNTS):
+    for c in sorted(set(TEST_COUNTS) | set(KEEP_ALL)):
         available = np.flatnonzero((labels == c) & keep)
-        n = TEST_COUNTS[c]
-        if len(available) < n:
-            if not allow_short:
-                raise RuntimeError(
-                    f"class {c!r}: only {len(available):,} records available after deduplication, "
-                    f"but TEST_COUNTS requires {n:,}.  This usually means the raw data or the "
-                    f"deduplication step has changed; update TEST_COUNTS (and Table 1 of the manuscript) "
-                    f"only after confirming the new counts, or pass allow_short=True to keep all available "
-                    f"records of this class."
-                )
+        if c in KEEP_ALL:
             pick = available
+            if len(pick) != KEEP_ALL[c]:
+                raise RuntimeError(f"class {c!r}: {len(pick):,} records remain after removing training duplicates, "
+                                   f"expected {KEEP_ALL[c]:,}; check the raw files and the training split")
         else:
-            pick = np.sort(rng.choice(available, size=n, replace=False))
+            if len(available) < TEST_COUNTS[c]:
+                raise RuntimeError(f"class {c!r}: only {len(available):,} records available, {TEST_COUNTS[c]:,} needed")
+            pick = np.sort(rng.choice(available, size=TEST_COUNTS[c], replace=False))
         picks.append(pick)
         report[c] = {"available": int(len(available)), "selected": int(len(pick))}
     return np.sort(np.concatenate(picks)), report
@@ -143,7 +112,7 @@ def draw_per_class(labels, keep, rng, allow_short=False):
 def split_and_cap(df, out_dir):
     counts = df["type"].value_counts()
     single = counts[counts == 1].index.tolist()
-    multi = df[~df["type"].isin(single)]
+    multi = df[~df["type"].isin(single)] if single else df   # no copy of the full frame when nothing is excluded
     train, test_pool = train_test_split(multi, test_size=0.3, stratify=multi["type"], random_state=SEED)
     if single:
         train = pd.concat([train, df[df["type"].isin(single)]])
@@ -157,7 +126,8 @@ def split_and_cap(df, out_dir):
 
 def make_test_set(out_dir, chunksize=200_000):
     train_path, pool_path = out_dir / "ton_iot_train.csv", out_dir / "ton_iot_test_pool.csv"
-    cols = pd.read_csv(train_path, nrows=0, **READ_AS_TEXT).columns.tolist()
+    # every column except source_file (the same record can occur in more than one raw file)
+    cols = [c for c in pd.read_csv(train_path, nrows=0, **READ_AS_TEXT).columns if c != "source_file"]
     train_keys = set()
     for chunk in pd.read_csv(train_path, chunksize=chunksize, **READ_AS_TEXT):
         train_keys.update(row_keys(chunk[cols]))
@@ -168,22 +138,13 @@ def make_test_set(out_dir, chunksize=200_000):
         labels.append(chunk["type"].str.strip().str.strip('"').str.strip().to_numpy())
         n += len(chunk)
     in_train, labels = np.concatenate(in_train), np.concatenate(labels)
-    selected, report = draw_per_class(labels, ~in_train, np.random.default_rng(SEED))
+    selected, report = draw_test_records(labels, ~in_train, np.random.default_rng(SEED))
     mask = np.zeros(n, dtype=bool)
     mask[selected] = True
 
-    # Fail fast if the drawn test set does not match the manuscript's Table 1.
-    actual_total = int(mask.sum())
-    if actual_total != EXPECTED_TEST_SIZE:
-        raise RuntimeError(
-            f"test set has {actual_total:,} records, expected {EXPECTED_TEST_SIZE:,}; "
-            f"per-class report: {json.dumps(report, sort_keys=True)}"
-        )
-    for c, expected in TEST_COUNTS.items():
-        if report[c]["selected"] != expected:
-            raise RuntimeError(
-                f"class {c!r}: selected {report[c]['selected']:,} records, expected {expected:,}"
-            )
+    if int(mask.sum()) != EXPECTED_TEST_SIZE:
+        raise RuntimeError(f"test set has {int(mask.sum()):,} records, expected {EXPECTED_TEST_SIZE:,}: "
+                           f"{json.dumps(report, sort_keys=True)}")
 
     out, first, offset = out_dir / "ton_iot_test.csv", True, 0
     for chunk in pd.read_csv(pool_path, chunksize=chunksize, **READ_AS_TEXT):
@@ -197,56 +158,58 @@ def make_test_set(out_dir, chunksize=200_000):
     print(f"Test set: {int(mask.sum()):,} records")
 
 
-def chronological_split(df, out_dir, draw="fixed"):
-    """
-    Within-class chronological split.
+def chronological_split(out_dir, original_test_file, chunksize=500_000):
+    """Within-class chronological split of the training records pooled with the original submission's test file."""
+    train = pd.read_csv(out_dir / "ton_iot_train.csv", **READ_AS_TEXT)
+    original = pd.read_csv(original_test_file, **READ_AS_TEXT)
+    original.columns = original.columns.str.strip()
+    cols = [c for c in train.columns if c in original.columns and c != "source_file"]
+    missing = sorted(set(train.columns) - set(cols) - {"source_file"})
+    if missing:
+        raise SystemExit(f"{original_test_file} lacks the columns {missing}")
+    pool = pd.concat([train[cols], original[cols]], ignore_index=True)
+    pool["type"] = pool["type"].str.replace("'", "").str.strip()
+    keys = pd.Series(row_keys(pool[cols]))
+    pool = pool.loc[~keys.duplicated().to_numpy()].reset_index(drop=True)
+    print(f"Chronological pool: {len(train):,} training + {len(original):,} original test records -> "
+          f"{len(pool):,} after removing exact duplicates")
 
-    draw="fixed" keeps TEST_COUNTS records per class (the current behaviour, capped at the available
-    records); draw="all" keeps every remaining latest-30% record per class, which matches the 562,625-record
-    chronological test set reported in the manuscript.
-    """
-    ts = pd.to_numeric(df["ts"], errors="coerce")
-    df = df.loc[ts.notna()].copy()
-    df["_ts"], df["_row"] = ts[ts.notna()].to_numpy(np.float64), np.arange(int(ts.notna().sum()))
+    ts = pd.to_numeric(pool["ts"], errors="coerce")
+    pool = pool.loc[ts.notna()].copy()
+    pool["_ts"], pool["_row"] = ts[ts.notna()].to_numpy(np.float64), np.arange(len(pool))
     train_parts, test_parts = [], []
-    for _, g in df.groupby("type", sort=True):
+    for _, g in pool.groupby("type", sort=True):
         g = g.sort_values(["_ts", "_row"], kind="mergesort")
         n_train = int(np.floor(0.7 * len(g)))
         train_parts.append(g.iloc[:n_train])
         test_parts.append(g.iloc[n_train:])
-    train = cap_training(pd.concat(train_parts)).drop(columns=["_ts", "_row"])
-    test = pd.concat(test_parts).drop(columns=["_ts", "_row"])
-    train_keys = set(row_keys(train))
-    keep = np.array([k not in train_keys for k in row_keys(test[train.columns])], dtype=bool)
-    labels = test["type"].astype(str).str.strip().to_numpy()
+    chrono_train = pd.concat(train_parts).drop(columns=["_ts", "_row"])
+    chrono_train["label"] = pd.to_numeric(chrono_train["label"], errors="coerce").fillna(0).astype(int)
+    chrono_train = cap_training(chrono_train)
+    chrono_test = pd.concat(test_parts).drop(columns=["_ts", "_row"])
 
-    if draw == "all":
-        selected = np.flatnonzero(keep)
-        report = {c: {"available": int(((labels == c) & keep).sum()),
-                      "selected": int(((labels == c) & keep).sum())}
-                  for c in sorted(TEST_COUNTS)}
-    elif draw == "fixed":
-        selected, report = draw_per_class(labels, keep, np.random.default_rng(SEED), allow_short=True)
-    else:
-        raise ValueError(f"unknown --chronological-draw value: {draw!r}")
-
-    test = test.iloc[selected]
-    train.reset_index(drop=True).to_csv(out_dir / "ton_iot_train_chronological.csv", index=False)
-    test.reset_index(drop=True).to_csv(out_dir / "ton_iot_test_chronological.csv", index=False)
+    report = {"pool_records": int(len(pool)), "train_records": int(len(chrono_train)),
+              "test_records": int(len(chrono_test)),
+              "test_per_class": chrono_test["type"].value_counts().sort_index().to_dict()}
+    chrono_train.reset_index(drop=True).to_csv(out_dir / "ton_iot_train_chronological.csv", index=False)
+    chrono_test.reset_index(drop=True).to_csv(out_dir / "ton_iot_test_chronological.csv", index=False)
     with open(out_dir / "ton_iot_chronological.json", "w") as f:
-        json.dump({"train_records": int(len(train)), "test_records": int(len(test)),
-                   "draw": draw, "per_class": report}, f, indent=2)
-    print(f"Chronological split ({draw}): {len(train):,} training and {len(test):,} test records")
+        json.dump(report, f, indent=2)
+    n_mitm = int(report["test_per_class"].get("mitm", 0))
+    print(f"Chronological split: {len(chrono_train):,} training and {len(chrono_test):,} test records "
+          f"({n_mitm} MITM)")
+    if (len(chrono_test), n_mitm) != (EXPECTED_CHRONOLOGICAL["test"], EXPECTED_CHRONOLOGICAL["mitm"]):
+        print(f"WARNING: expected {EXPECTED_CHRONOLOGICAL['test']:,} test records "
+              f"({EXPECTED_CHRONOLOGICAL['mitm']} MITM); check the original test file before training on this split")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Prepare the TON-IoT network data")
     parser.add_argument("--raw-dir", default="raw/ton_iot", help="folder with the 23 Network_dataset_*.csv files")
     parser.add_argument("--out-dir", default="data")
-    parser.add_argument("--skip-chronological", action="store_true")
-    parser.add_argument("--chronological-draw", choices=["fixed", "all"], default="fixed",
-                        help="'fixed' uses TEST_COUNTS (default); 'all' keeps every remaining latest-30%% "
-                             "record per class, matching the manuscript's 562,625-record chronological test set")
+    parser.add_argument("--original-test-file", default=None,
+                        help="TON-IoT test file of the original submission (538,917 records); needed for the "
+                             "chronological split, which is skipped without it")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -257,5 +220,7 @@ if __name__ == "__main__":
     data = load_combined(combined)
     split_and_cap(data, out_dir)
     make_test_set(out_dir)
-    if not args.skip_chronological:
-        chronological_split(data, out_dir, draw=args.chronological_draw)
+    if args.original_test_file:
+        chronological_split(out_dir, args.original_test_file)
+    else:
+        print("No --original-test-file given: chronological split skipped")

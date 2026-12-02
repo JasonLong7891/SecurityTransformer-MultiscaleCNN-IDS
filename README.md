@@ -36,7 +36,9 @@ pip install -r requirements.txt
 ```
 
 A CUDA GPU is needed to train the hybrid model on the full data sets and to compute the frozen-BERT embeddings;
-data preparation, the classifier stage of the frozen-BERT baseline and the analysis run on CPU.
+data preparation, the classifier stage of the frozen-BERT baseline and the analysis run on CPU. If an encoder folder
+holds PyTorch weights (`pytorch_model.bin`), PyTorch must also be installed, because the TensorFlow encoder is
+loaded from them (or use `--encoder-backend torch`).
 
 ## Data and encoders
 
@@ -52,8 +54,21 @@ data preparation, the classifier stage of the frozen-BERT baseline and the analy
 1. **Prepare the data**
 
    ```
-   python data_preparation/prepare_ton_iot.py --raw-dir <folder with Network_dataset_*.csv> --out-dir data
+   python data_preparation/prepare_ton_iot.py --raw-dir <folder with Network_dataset_*.csv> --out-dir data \
+       --original-test-file <TON-IoT test file of the original submission>
    cp <path>/DNN-EdgeIIoT-dataset.csv data/
+   ```
+
+   The script checks the TON-IoT test set against the expected per-class counts (488,162 records) and stops if
+   they differ. The chronological split needs the TON-IoT test file of the original submission (538,917 records,
+   available from the corresponding author on request); without `--original-test-file` it is skipped.
+
+   The numerical fields of the CNN pathway were chosen with `data_preparation/feature_ranking.py`, which ranks the
+   fields on the training records:
+
+   ```
+   python data_preparation/feature_ranking.py --dataset ton_iot --csv data/ton_iot_train.csv
+   python data_preparation/feature_ranking.py --dataset edge_iiot --csv data/DNN-EdgeIIoT-dataset.csv --seed 42
    ```
 
 2. **Train and evaluate the hybrid model** (one run per seed)
@@ -75,7 +90,9 @@ data preparation, the classifier stage of the frozen-BERT baseline and the analy
    | `--split chronological` | TON-IoT only: within-class chronological split |
    | `--no-host-fields` | Edge-IIoTset only: host fields replaced by 0.0.0.0 |
    | `--robustness` | also evaluate test-time perturbations of the numerical and categorical inputs |
-   | `--quick-test` | 2% of the data and one epoch per phase, to check the setup |
+   | `--quick-test` | 2% of the data and one epoch per phase, to check the setup (saved under `<run>_quicktest`) |
+   | `--skip-existing` | do nothing if the run has already been completed |
+   | `--data-dir`, `--results-dir`, `--cache-dir` | input, output and cache folders (`data`, `results`, `cache`) |
 
    Each run first draws a stratified 20% validation split from the training records. Class imbalance is handled
    in the remaining training records only: SMOTE-NC raises the MITM class to the size of the Injection (TON-IoT) or
@@ -104,6 +121,11 @@ data preparation, the classifier stage of the frozen-BERT baseline and the analy
    | `numeric_only` | numerical and Boolean fields only, without the text embedding |
 
 4. **All configurations and summary**
+
+   `run_experiments.sh` runs the 60 hybrid-model runs (20 per seed), the proposed model first. Completed runs
+   are skipped, so the script can be started again after an interruption; each run writes its output to
+   `logs/<dataset>_<run>.log`, and a failed run is listed in `logs/failed.txt` while the others continue. The
+   folders can be changed with `DATA_DIR`, `RESULTS_DIR`, `CACHE_DIR` and `LOG_DIR`.
 
    ```
    bash run_experiments.sh

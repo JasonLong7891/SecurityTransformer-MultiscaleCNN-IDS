@@ -59,7 +59,8 @@ MAX_CLASS_WEIGHT = 100.0
 ENCODERS = {"securedeberta": {"env": "SECUREDEBERTA_PATH", "default": None, "revision": None},
             "debertav3": {"env": "DEBERTAV3_PATH", "default": "microsoft/deberta-v3-base",
                           "revision": "8ccc9b6f36199bec6961081d44eb72fb3f7353f3"},
-            "securebert": {"env": "SECUREBERT_PATH", "default": "ehsanaghaei/SecureBERT", "revision": None}}
+            "securebert": {"env": "SECUREBERT_PATH", "default": "ehsanaghaei/SecureBERT",
+                           "revision": "3a47918dd874e5c769efd152b51c5756a953fb67"}}
 MAX_TEXT_TOKENS = 64
 
 VALIDATION_FRACTION = 0.20
@@ -90,13 +91,19 @@ parser.add_argument("--robustness", action="store_true", help="also evaluate tes
 parser.add_argument("--deterministic", action="store_true", help="deterministic TensorFlow ops (slower)")
 parser.add_argument("--cache-dir", default="cache", help="cached [CLS] vectors of the frozen encoder")
 parser.add_argument("--quick-test", action="store_true", help="2%% of the data and one epoch per phase")
+parser.add_argument("--skip-existing", action="store_true", help="exit if this run has already been completed")
 args = parser.parse_args()
 
 run_name = ("notext" if args.no_text else args.encoder) + f"_{args.fusion}_{args.imbalance}"
 if args.split != "random":
     run_name += f"_{args.split}"
+if args.quick_test:
+    run_name += "_quicktest"
 out_dir = Path(args.results_dir) / "ton_iot" / run_name / f"seed{args.seed}"
 print(f"Run: {run_name}, seed {args.seed} -> {out_dir}")
+if args.skip_existing and (out_dir / "metrics.json").exists():
+    print("Already completed; skipping.")
+    raise SystemExit(0)
 
 # ======================================================================================================
 # Reproducibility
@@ -129,7 +136,7 @@ def load_split_file(path):
         raise ValueError(f"unknown labels in {path}: {sorted(raw[df['label_name'].isna()].unique())[:10]}")
     for col in NUMERIC_FIELDS:   # non-numeric or missing values become 0
         df[col] = pd.to_numeric(df[col].astype(str).str.replace("'", "").str.strip(),
-                                errors="coerce").fillna(0).astype(np.float32)
+                                errors="coerce").fillna(0).astype(np.float64)
     for col in CATEGORICAL_FIELDS:
         df[col] = df[col].astype(str).str.strip()
     return df
@@ -188,7 +195,7 @@ def smote_nc(minority, n_new, k, seed):
     new = minority.iloc[base].reset_index(drop=True).copy()
     for j, c in enumerate(cont):
         v = np.maximum(raw[base, j] + lam * (raw[partner, j] - raw[base, j]), 0.0)
-        new[c] = (np.rint(v) if SMOTE_NC_CONTINUOUS[c] == "int" else v).astype(np.float32)
+        new[c] = np.rint(v) if SMOTE_NC_CONTINUOUS[c] == "int" else v
     for j, c in enumerate(nom):
         first_row = {}
         for r, code in enumerate(codes[:, j]):
@@ -255,11 +262,14 @@ y = {name: df["label_name"].map(label_index).to_numpy(np.int64)
 # ======================================================================================================
 def serialize(df):
     """proto_service[state]|PKTS:src/dst|BYTES:src/dst|DUR:secs|TTL:ip_bytes|PORTS:src->dst"""
+    def as_int(s):
+        return s.round().astype(np.int64).astype(str)
+
     text = (df["proto"] + "_" + df["service"] + "[" + df["conn_state"] + "]|" +
-            "PKTS:" + df["src_pkts"].astype(str) + "/" + df["dst_pkts"].astype(str) + "|" +
-            "BYTES:" + df["src_bytes"].astype(str) + "/" + df["dst_bytes"].astype(str) + "|" +
+            "PKTS:" + as_int(df["src_pkts"]) + "/" + as_int(df["dst_pkts"]) + "|" +
+            "BYTES:" + as_int(df["src_bytes"]) + "/" + as_int(df["dst_bytes"]) + "|" +
             "DUR:" + df["duration"].apply(lambda x: f"{x:.2f}") + "s|" +
-            "TTL:" + (df["src_ip_bytes"] + df["dst_ip_bytes"]).astype(str) + "|" +
+            "TTL:" + as_int(df["src_ip_bytes"] + df["dst_ip_bytes"]) + "|" +
             "PORTS:" + df["src_port"] + "->" + df["dst_port"])
     return text.to_numpy(dtype=object)
 
@@ -530,7 +540,7 @@ if args.robustness:
 # ======================================================================================================
 out_dir.mkdir(parents=True, exist_ok=True)
 np.savez_compressed(out_dir / "predictions.npz", y_true=y["test"].astype(np.int16), y_pred=y_pred.astype(np.int16),
-                    probs=probs.astype(np.float16))
+                    probs=probs.astype(np.float32))
 summary = {"dataset": "ton_iot", "run": run_name, "seed": args.seed, "options": vars(args),
            "records": {"train": int(len(train_df)), "train_added_by_oversampling": int((~real).sum()),
                        "validation": int(len(val_df)), "test": int(len(test_df))},

@@ -64,7 +64,8 @@ MAX_CLASS_WEIGHT = 100.0
 ENCODERS = {"securedeberta": {"env": "SECUREDEBERTA_PATH", "default": None, "revision": None},
             "debertav3": {"env": "DEBERTAV3_PATH", "default": "microsoft/deberta-v3-base",
                           "revision": "8ccc9b6f36199bec6961081d44eb72fb3f7353f3"},
-            "securebert": {"env": "SECUREBERT_PATH", "default": "ehsanaghaei/SecureBERT", "revision": None}}
+            "securebert": {"env": "SECUREBERT_PATH", "default": "ehsanaghaei/SecureBERT",
+                           "revision": "3a47918dd874e5c769efd152b51c5756a953fb67"}}
 MAX_TEXT_TOKENS = 64
 
 VALIDATION_FRACTION = 0.20
@@ -96,13 +97,19 @@ parser.add_argument("--robustness", action="store_true", help="also evaluate tes
 parser.add_argument("--deterministic", action="store_true", help="deterministic TensorFlow ops (slower)")
 parser.add_argument("--cache-dir", default="cache", help="cached [CLS] vectors of the frozen encoder")
 parser.add_argument("--quick-test", action="store_true", help="2%% of the data and one epoch per phase")
+parser.add_argument("--skip-existing", action="store_true", help="exit if this run has already been completed")
 args = parser.parse_args()
 
 run_name = ("notext" if args.no_text else args.encoder) + f"_{args.fusion}_{args.imbalance}"
 if args.no_host_fields:
     run_name += "_nohosts"
+if args.quick_test:
+    run_name += "_quicktest"
 out_dir = Path(args.results_dir) / "edge_iiot" / run_name / f"seed{args.seed}"
 print(f"Run: {run_name}, seed {args.seed} -> {out_dir}")
+if args.skip_existing and (out_dir / "metrics.json").exists():
+    print("Already completed; skipping.")
+    raise SystemExit(0)
 
 # ======================================================================================================
 # Reproducibility
@@ -157,7 +164,7 @@ for col in NUMERIC_FIELDS[:-1] + ["http_request_uri_query", "http_request_full_u
         data[col] = 0
 for col in NUMERIC_FIELDS[:-1]:   # non-numeric or missing values become 0
     data[col] = pd.to_numeric(data[col].astype(str).str.replace("'", "").str.strip(),
-                              errors="coerce").fillna(0).astype(np.float32)
+                              errors="coerce").fillna(0).astype(np.float64)
 for col in CATEGORICAL_FIELDS:
     data[col] = categorical_value(data[col], col)
 for col in HOST_FIELDS:
@@ -211,7 +218,7 @@ def smote_nc(minority, n_new, k, seed):
     new = minority.iloc[base].reset_index(drop=True).copy()
     for j, c in enumerate(cont):
         v = np.maximum(raw[base, j] + lam * (raw[partner, j] - raw[base, j]), 0.0)
-        new[c] = (np.rint(v) if SMOTE_NC_CONTINUOUS[c] == "int" else v).astype(np.float32)
+        new[c] = np.rint(v) if SMOTE_NC_CONTINUOUS[c] == "int" else v
     for j, c in enumerate(nom):
         first_row = {}
         for r, code in enumerate(codes[:, j]):
@@ -574,7 +581,7 @@ if args.robustness:
 # ======================================================================================================
 out_dir.mkdir(parents=True, exist_ok=True)
 np.savez_compressed(out_dir / "predictions.npz", y_true=y["test"].astype(np.int16), y_pred=y_pred.astype(np.int16),
-                    probs=probs.astype(np.float16))
+                    probs=probs.astype(np.float32))
 summary = {"dataset": "edge_iiot", "run": run_name, "seed": args.seed, "options": vars(args),
            "records": {"train": int(len(train_df)), "train_added_by_oversampling": int((~real).sum()),
                        "validation": int(len(val_df)), "test": int(len(test_df))},
